@@ -19,7 +19,9 @@ Left pane (launchd) — keys active when focused:
   / (slash) filter (Enter to apply, Esc to cancel)    c clear filter
   j / ↓     down                                       k / ↑   up
   g / G     top / bottom
-  Enter     follow log live (any key returns)
+  Enter     fleet agent: open Claude Code on it (herdr pane, right of this one)
+            other job:   follow log live (any key returns)
+  l         follow log live (any key returns)
   R         restart selected job (kickstart -k)
   s         stop selected job (SIGTERM)
 
@@ -35,6 +37,7 @@ import json
 import os
 import pickle
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -602,11 +605,22 @@ def launch_claude_on_agent(job: dict) -> str:
     if not shutil.which("herdr"):
         return fallback("herdr fehlt")
 
-    def herdr_error(out: str) -> str:
+    def herdr(*args: str, timeout: int = 15) -> tuple[str, dict]:
+        """Run a herdr subcommand; return (error_text, parsed_json). error_text
+        is '' on success. herdr prints json on success and error-json on
+        failure — both are captured so nothing bleeds over the curses screen."""
+        p = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=timeout)
+        data: dict = {}
         try:
-            return json.loads(out).get("error", {}).get("code", "")
-        except (ValueError, AttributeError):
-            return ""
+            data = json.loads(p.stdout) if p.stdout.strip() else {}
+        except ValueError:
+            data = {}
+        err = ""
+        if isinstance(data, dict) and data.get("error"):
+            err = data["error"].get("code") or data["error"].get("message") or "error"
+        elif p.returncode != 0:
+            err = (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1][:60]
+        return err, data if isinstance(data, dict) else {}
 
     # cwd: the agent's own WorkingDirectory wins; hausverwaltung agents get the
     # repo (CLAUDE.md-Kontext); everything else starts at home.
@@ -616,41 +630,60 @@ def launch_claude_on_agent(job: dict) -> str:
     # Unique per press — every Enter is a FRESH session by design.
     name = f"fix-{short}-{time.strftime('%H%M%S')}"
 
+    # The prompt is multi-line and full of backticks/quotes — never put it on a
+    # shell command line that gets typed into a pane. Write it to a file and
+    # let the shell expand it via $(cat …).
+    prompt_dir = Path.home() / ".cache" / "agenttop" / "prompts"
+    try:
+        prompt_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file = prompt_dir / f"{name}.txt"
+        prompt_file.write_text(prompt)
+    except OSError as e:
+        return fallback(f"Prompt-Datei: {type(e).__name__}")
+    cmd = f'cd {shlex.quote(workdir)} && claude "$(cat {shlex.quote(str(prompt_file))})"'
+
     # Inside herdr, agenttop knows its own tab (HERDR_TAB_ID is set in every
     # pane): split RIGHT next to this very session — agenttop stays visible on
     # the left, Claude works beside it. Anchor to OUR tab explicitly; splitting
     # relative to the focused pane would land in whatever tab the user switched
-    # to. Outside herdr, fall back to a fresh dedicated workspace.
+    # to. Outside herdr (or if our pane can't be found), open a fresh dedicated
+    # workspace instead. herdr's CLI has no "agent start" — the real primitives
+    # are `pane split` + `pane run`.
     own_tab = os.environ.get("HERDR_TAB_ID", "")
+    own_pane = os.environ.get("HERDR_PANE_ID", "")
     wsid = ""
     try:
-        if own_tab:
-            start = subprocess.run(["herdr", "agent", "start", name, "--tab", own_tab,
-                                    "--split", "right", "--focus", "--cwd", workdir,
-                                    "--", "claude", prompt],
-                                   capture_output=True, text=True, timeout=20)
-            err = herdr_error(start.stdout)
-            if start.returncode != 0 or err:
-                return fallback(f"herdr split: {err or 'exit ' + str(start.returncode)}")
+        if own_tab and not own_pane:
+            err, data = herdr("pane", "list")
+            panes = [p for p in (data.get("result", {}).get("panes") or [])
+                     if isinstance(p, dict) and str(p.get("tab_id", "")) == own_tab]
+            focused = [p for p in panes if p.get("focused")]
+            if focused or panes:
+                own_pane = str((focused or panes)[0].get("pane_id", ""))
+        if own_pane:
+            err, data = herdr("pane", "split", own_pane, "--direction", "right",
+                              "--cwd", workdir, "--focus")
+            if err:
+                return fallback(f"herdr split: {err}")
+            new_pane = str(data["result"]["pane"]["pane_id"])
+            err, _ = herdr("pane", "run", new_pane, cmd)
+            if err:
+                subprocess.run(["herdr", "pane", "close", new_pane], capture_output=True, timeout=10)
+                return fallback(f"herdr run: {err}")
             return f"Claude ({name}) öffnet rechts daneben …"
 
-        ws = subprocess.run(["herdr", "workspace", "create", "--cwd", workdir,
-                             "--label", f"🔭 {short}", "--focus"],
-                            capture_output=True, text=True, timeout=15)
-        err = herdr_error(ws.stdout)
-        if ws.returncode != 0 or err:
-            return fallback(f"herdr workspace: {err or 'exit ' + str(ws.returncode)}")
-        wsid = json.loads(ws.stdout)["result"]["workspace"]["workspace_id"]
-        start = subprocess.run(["herdr", "agent", "start", name, "--workspace", wsid,
-                                "--focus", "--", "claude", prompt],
-                               capture_output=True, text=True, timeout=20)
-        err = herdr_error(start.stdout)
-        if start.returncode != 0 or err:
+        err, data = herdr("workspace", "create", "--cwd", workdir, "--label", f"🔭 {short}")
+        if err:
+            return fallback(f"herdr workspace: {err}")
+        wsid = str(data["result"]["workspace"]["workspace_id"])
+        root_pane = str(data["result"]["root_pane"]["pane_id"])
+        err, _ = herdr("pane", "run", root_pane, cmd)
+        if err:
             # never leave an empty shell behind
             subprocess.run(["herdr", "workspace", "close", wsid], capture_output=True, timeout=10)
-            return fallback(f"herdr start: {err or 'exit ' + str(start.returncode)}")
+            return fallback(f"herdr run: {err}")
         return f"Claude ({name}) öffnet für {short} …"
-    except (subprocess.SubprocessError, KeyError, ValueError, json.JSONDecodeError) as e:
+    except (subprocess.SubprocessError, KeyError, TypeError, ValueError) as e:
         if wsid:
             subprocess.run(["herdr", "workspace", "close", wsid], capture_output=True, timeout=10)
         return fallback(f"herdr-Start fehlgeschlagen ({type(e).__name__})")
