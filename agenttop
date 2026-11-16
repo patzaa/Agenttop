@@ -8,12 +8,19 @@ Two-pane vertical split:
           5h rolling window, per-model + per-project breakdown, active
           sessions, 7-day history. Per-session live tail.
 
+Fleet mode (default) also lists your Claude Code CLOUD ROUTINES (scheduled
+remote agents on claude.ai) as `cloud/<account>: <name>` rows, worst-first with
+the launchd agents: failed last run, enabled-but-not-scheduled and a missing or
+expired account login stand out like an unhealthy agent. Read-only (GET), one
+request per hv profile every 10 min (cache ~/.cache/agenttop/routines.json);
+agenttop never refreshes a token or writes the keychain — expired is shown.
+
 Auto-refreshes every 2s. Zero deps — Python stdlib (curses + json).
 
 Global keys:
   q / Q     quit
   Tab       cycle pane focus
-  r         force refresh
+  r         force refresh (also re-fetches cloud routines)
 
 Left pane (launchd) — keys active when focused:
   / (slash) filter (Enter to apply, Esc to cancel)    c clear filter
@@ -24,6 +31,10 @@ Left pane (launchd) — keys active when focused:
   l         follow log live (any key returns)
   R         restart selected job (kickstart -k)
   s         stop selected job (SIGTERM)
+  cloud row Enter = full detail (session id, repo, failure reason); R/s/x/l
+            are refused — routines are changed on claude.ai, never here
+
+CLI:  --once  --once-claude [--no-fetch]  --once-cloud [--no-fetch]
 
 Right pane (Claude) — keys active when focused:
   j / ↓     down                                       k / ↑   up
@@ -189,6 +200,382 @@ class LimitsFetcher:
         finally:
             with self.lock:
                 self.fetching = False
+
+# ── cloud routines (Claude Code scheduled remote agents on claude.ai) ──
+#
+# Routines live per claude.ai ACCOUNT, so every hv profile is asked with its own
+# OAuth access token. Hard rules (the token belongs to hv-switch, not to us):
+#   · READ the keychain only — never refresh a token, never write the keychain,
+#     never touch slot-map/labels. Refresh tokens are single-use: a refresh from
+#     here would silently break hv-switch's copy. Expired → show it, skip.
+#   · the token lives in a local variable for one GET and is never printed,
+#     logged, cached or persisted. The cache holds only the parsed, non-secret
+#     routine list + per-account state.
+#   · GET only. No create/update/run.
+
+USAGE_DIR = Path.home() / ".claude-usage"
+CLOUD_LABELS = USAGE_DIR / "labels.json"
+CLOUD_SLOTMAP = USAGE_DIR / "slot-map.json"
+CLOUD_CACHE = CACHE_DIR / "routines.json"
+CLOUD_TTL_SECONDS = 600
+CLOUD_API = "https://api.anthropic.com/v1/code/triggers"
+CLOUD_HEADERS = {
+    "anthropic-beta": "ccr-triggers-2026-01-30",
+    "anthropic-version": "2023-06-01",
+    "accept": "application/json",
+}
+CLOUD_PROFILE_RE = re.compile(r"^hv\d+$")  # utum (enterprise) is never queried
+BERLIN = "Europe/Berlin"
+WEEKDAYS_DE = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"]  # cron dow order (0 = Sunday)
+
+# account state → (health state for the row, German text, fix hint)
+CLOUD_ACCOUNT_STATES = {
+    "no_login": ("stale", "Login fehlt — Routinen dieses Kontos unbekannt",
+                 "kein Zugangsschlüssel im Schlüsselbund (Slot/Vault leer) — `hv-switch status` zeigt das Profil"),
+    "expired":  ("stale", "Token abgelaufen — Routinen dieses Kontos unbekannt",
+                 "Profil einmal benutzen (hv-switch to <n>) — hv-switch erneuert das Token, agenttop nie"),
+    "rejected": ("stale", "Token abgelehnt (401/403) — Routinen unbekannt",
+                 "Login des Profils prüfen: `hv-switch status` / `hv-switch reconcile`"),
+    "error":    ("transient", "Abruf fehlgeschlagen — zeige letzten Stand",
+                 "nichts zu tun, wenn es sich beim nächsten Abruf (r) klärt"),
+}
+
+
+def _keychain_read(service: str) -> str:
+    """Raw secret of one generic-password item, '' if absent. READ-ONLY."""
+    try:
+        r = subprocess.run(
+            ["security", "find-generic-password", "-s", service, "-a", getpass.getuser(), "-w"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _http_get_json(url: str, token: str, timeout: int = 15):
+    """One authenticated GET. Returns (status, json|None). Never logs the token."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, method="GET",
+                                 headers={**CLOUD_HEADERS, "Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def cloud_profiles() -> list:
+    """[{short, dir, label}] for every hv profile declared in labels.json."""
+    try:
+        prof = json.loads(CLOUD_LABELS.read_text()).get("profiles", {})
+    except (OSError, json.JSONDecodeError, AttributeError):
+        prof = {}
+    out = []
+    for short in sorted(prof):
+        if CLOUD_PROFILE_RE.match(short):
+            out.append({"short": short, "dir": str(Path.home() / f".claude-{short}"),
+                        "label": (prof[short] or {}).get("label") or short})
+    return out
+
+
+def cloud_credential_service(profile_dir: str, slotmap: dict) -> str:
+    """Keychain service holding the profile's CANONICAL credential — the same rule
+    as hv-switch's canonical_read: home slot when the slot serves the profile
+    itself (or has no map entry), the hv-switch vault while it is mounted over."""
+    mounted = slotmap.get(profile_dir) or profile_dir
+    if mounted == profile_dir:
+        import hashlib
+        return "Claude Code-credentials-" + hashlib.sha256(profile_dir.encode()).hexdigest()[:8]
+    return "hv-switch-vault-" + os.path.basename(profile_dir).replace(".claude-", "")
+
+
+def _cloud_access_token(profile_dir: str, slotmap: dict, now: float):
+    """(state, token). state ∈ ok|no_login|expired. Token only when ok."""
+    raw = _keychain_read(cloud_credential_service(profile_dir, slotmap))
+    if not raw:
+        return "no_login", None
+    try:
+        oauth = json.loads(raw).get("claudeAiOauth") or {}
+    except (json.JSONDecodeError, AttributeError):
+        return "no_login", None
+    token = oauth.get("accessToken")
+    if not token:
+        return "no_login", None
+    exp = oauth.get("expiresAt")
+    if isinstance(exp, (int, float)) and exp / 1000 < now + 60:
+        return "expired", None
+    return "ok", token
+
+
+def parse_routine(t: dict, account: str) -> dict:
+    """Keep only the non-secret fields a view needs (the API also returns the
+    full prompt — never cached)."""
+    lr = t.get("last_run") or {}
+    ccr = ((t.get("job_config") or {}).get("ccr") or {}).get("session_context") or {}
+    repos = []
+    for s in ccr.get("sources") or []:
+        url = ((s or {}).get("git_repository") or {}).get("url")
+        if url:
+            repos.append(url)
+    return {
+        "id": t.get("id") or "",
+        "name": t.get("name") or t.get("id") or "?",
+        "account": account,
+        "enabled": bool(t.get("enabled")),
+        "cron": t.get("cron_expression") or "",
+        "next_run_at": t.get("next_run_at") or "",
+        "last_fired_at": t.get("last_fired_at") or "",
+        "last_status": lr.get("status") or "",
+        "last_finished_at": lr.get("finished_at") or "",
+        "last_failure": lr.get("failure_reason") or "",
+        "last_session": lr.get("session_id") or "",
+        "suspension": t.get("suspension_reason") or "",
+        "model": ccr.get("model") or ((t.get("derived_state") or {}).get("model") or ""),
+        "repos": repos,
+    }
+
+
+def fetch_cloud_routines(prev: dict = None, now: float = None) -> dict:
+    """Ask every hv account for its routines. A failing account keeps its last
+    known routines (network) or drops them (no/expired login = unknown)."""
+    now = now or time.time()
+    prev = prev or {}
+    prev_acc = prev.get("accounts") or {}
+    prev_rt = prev.get("routines") or []
+    try:
+        slotmap = json.loads(CLOUD_SLOTMAP.read_text())
+        if not isinstance(slotmap, dict):
+            slotmap = {}
+    except (OSError, json.JSONDecodeError):
+        slotmap = {}
+    accounts, routines = {}, []
+    for p in cloud_profiles():
+        acc = {"label": p["label"], "state": "ok", "detail": "",
+               "ok_ts": (prev_acc.get(p["short"]) or {}).get("ok_ts", 0), "has_more": False}
+        state, token = _cloud_access_token(p["dir"], slotmap, now)
+        if state != "ok":
+            acc["state"] = state
+            accounts[p["short"]] = acc
+            continue
+        try:
+            status, body = _http_get_json(CLOUD_API, token)
+        except Exception as e:  # network, DNS, TLS, JSON — keep the last state
+            status, body = None, None
+            acc["detail"] = type(e).__name__
+        finally:
+            token = None
+        if status == 200 and isinstance(body, dict):
+            acc["ok_ts"] = now
+            acc["has_more"] = bool(body.get("has_more"))
+            routines += [parse_routine(t, p["short"]) for t in body.get("data") or []
+                         if isinstance(t, dict)]
+        else:
+            acc["state"] = "rejected" if status in (401, 403) else "error"
+            if status and not acc["detail"]:
+                acc["detail"] = f"HTTP {status}"
+            if acc["state"] == "error":
+                routines += [r for r in prev_rt if r.get("account") == p["short"]]
+        accounts[p["short"]] = acc
+    return {"ts": now, "accounts": accounts, "routines": routines}
+
+
+def _cron_berlin(cron: str, ref: float = None) -> str:
+    """'0 0 * * 2,4' (UTC) → 'Di,Do 01:00' in Berlin time, using the UTC offset at
+    `ref` (next run). Anything fancier stays raw, honestly labelled UTC."""
+    parts = cron.split()
+    if len(parts) != 5:
+        return f"{cron} UTC" if cron else "—"
+    mi, hr, dom, mon, dow = parts
+    if not (mi.isdigit() and hr.isdigit() and dom == "*" and mon == "*"):
+        return f"{cron} UTC"
+    try:
+        from datetime import timezone
+        from zoneinfo import ZoneInfo
+        base = datetime.fromtimestamp(ref or time.time(), timezone.utc)
+        utc_dt = base.replace(hour=int(hr), minute=int(mi), second=0, microsecond=0)
+        loc = utc_dt.astimezone(ZoneInfo(BERLIN))
+        shift = (loc.date() - utc_dt.date()).days
+    except Exception:
+        return f"{cron} UTC"
+    hm = f"{loc.hour:02d}:{loc.minute:02d}"
+    if dow == "*":
+        return f"täglich {hm}"
+    days = []
+    for tok in dow.split(","):
+        if tok.isdigit():
+            days.append(WEEKDAYS_DE[(int(tok) + shift) % 7])
+        elif re.fullmatch(r"\d-\d", tok):
+            a, b = (int(x) for x in tok.split("-"))
+            days.append(f"{WEEKDAYS_DE[(a + shift) % 7]}–{WEEKDAYS_DE[(b + shift) % 7]}")
+        else:
+            return f"{cron} UTC"
+    return f"{','.join(days)} {hm}"
+
+
+def _fmt_berlin(iso: str) -> str:
+    """ISO-UTC → 'Di 17.11. 01:09' Berlin, '—' if empty/unparseable."""
+    if not iso:
+        return "—"
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.fromtimestamp(_iso_to_epoch(iso), ZoneInfo(BERLIN))
+    except Exception:
+        return iso
+    return f"{WEEKDAYS_DE[(dt.weekday() + 1) % 7]} {dt:%d.%m. %H:%M}"
+
+
+def _fmt_age_de(sec: float) -> str:
+    sec = max(0, int(sec))
+    if sec < 90:
+        return "gerade"
+    if sec < 5400:
+        return f"{sec // 60} min"
+    if sec < 2 * 86400:
+        return f"{sec // 3600} h"
+    return f"{sec // 86400} d"
+
+
+def _iso_epoch_or_none(iso: str):
+    try:
+        return _iso_to_epoch(iso) if iso else None
+    except (ValueError, TypeError):
+        return None
+
+
+def routine_health(r: dict, now: float = None) -> dict:
+    """{state, symptom, fix} in the fleet's HEALTH vocabulary."""
+    now = now or time.time()
+    st = (r.get("last_status") or "").upper()
+    st_word = st.replace("ROUTINE_RUN_STATUS_", "").lower() or "—"
+    if not r.get("enabled"):
+        return {"state": "disabled", "symptom": "auf claude.ai abgeschaltet", "fix": ""}
+    if r.get("suspension"):
+        return {"state": "blocked", "symptom": f"ausgesetzt: {r['suspension']}",
+                "fix": "Routine auf claude.ai prüfen (agenttop ändert nichts)"}
+    running = any(k in st for k in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS", "STARTED"))
+    if st and not running and "SUCCEEDED" not in st and "UNSPECIFIED" not in st:
+        why = (r.get("last_failure") or "").replace("ROUTINE_RUN_FAILURE_REASON_", "").lower()
+        sym = f"letzter Lauf {st_word}" + (f" ({why})" if why and why != "unspecified" else "")
+        return {"state": "failing", "symptom": sym,
+                "fix": "Session des letzten Laufs auf claude.ai öffnen (Session-ID unten)"}
+    nxt = _iso_epoch_or_none(r.get("next_run_at"))
+    if nxt is None:
+        return {"state": "stale", "symptom": "an, aber kein nächster Lauf geplant",
+                "fix": "Zeitplan der Routine auf claude.ai prüfen"}
+    if nxt < now - 900:
+        return {"state": "stale", "symptom": f"nächster Lauf überfällig (geplant {_fmt_berlin(r['next_run_at'])})",
+                "fix": "Routine auf claude.ai prüfen — der Scheduler hat sie nicht gestartet"}
+    if running:
+        return {"state": "healthy", "symptom": "läuft gerade", "fix": ""}
+    if not st or "UNSPECIFIED" in st:
+        return {"state": "healthy", "symptom": "noch kein Lauf", "fix": ""}
+    return {"state": "healthy", "symptom": f"letzter Lauf ok · {_fmt_berlin(r.get('last_finished_at'))}", "fix": ""}
+
+
+def cloud_rows(data: dict, now: float = None) -> list:
+    """Job-shaped rows for the fleet list: one per routine, plus one per account
+    whose routines are unknown (login missing/expired/rejected) or stale (error)."""
+    now = now or time.time()
+    rows = []
+    accounts = (data or {}).get("accounts") or {}
+    for r in (data or {}).get("routines") or []:
+        h = routine_health(r, now)
+        acc_label = (accounts.get(r.get("account")) or {}).get("label") or r.get("account", "?")
+        nxt = _iso_epoch_or_none(r.get("next_run_at"))
+        rows.append({
+            "kind": "cloud", "routine": r, "account_label": acc_label,
+            "label": f"cloud.{acc_label}.{r['name']}",
+            "display": f"cloud/{acc_label}: {r['name']}",
+            "schedule": _cron_berlin(r.get("cron", ""), nxt),
+            "pid": "cloud", "exit": "-", "log_size": None, "log_path": None,
+            "health": h, "icon": HEALTH_ICON[h["state"]], "color": HEALTH_COLOR[h["state"]],
+            "status_text": h["state"],
+        })
+    for short, acc in sorted(accounts.items()):
+        if acc.get("state", "ok") == "ok":
+            continue
+        hstate, text, fix = CLOUD_ACCOUNT_STATES.get(acc["state"], CLOUD_ACCOUNT_STATES["error"])
+        if acc["state"] == "error":
+            ok_ts = acc.get("ok_ts") or 0
+            text += f" (Stand vor {_fmt_age_de(now - ok_ts)})" if ok_ts else " (noch nie geladen)"
+        if acc.get("detail"):
+            text += f" · {acc['detail']}"
+        fix = fix.replace("<n>", short.replace("hv", ""))
+        h = {"state": hstate, "symptom": text, "fix": fix}
+        rows.append({
+            "kind": "cloud", "account": short, "account_label": acc.get("label") or short,
+            "label": f"cloud.{acc.get('label') or short}",
+            "display": f"cloud/{acc.get('label') or short}: Konto",
+            "schedule": "—", "pid": "cloud", "exit": "-", "log_size": None, "log_path": None,
+            "health": h, "icon": HEALTH_ICON[hstate], "color": HEALTH_COLOR[hstate],
+            "status_text": {"no_login": "no login", "expired": "expired",
+                            "rejected": "rejected"}.get(acc["state"], hstate),
+        })
+    return rows
+
+
+class CloudFetcher:
+    """LimitsFetcher's pattern for cloud routines: JSON cache in ~/.cache/agenttop,
+    background thread, TTL 10 min. Network failure keeps the last list."""
+
+    def __init__(self):
+        self.data: dict = {}
+        self.fetching = False
+        self.lock = threading.Lock()
+        try:
+            self.data = json.loads(CLOUD_CACHE.read_text())
+        except (OSError, json.JSONDecodeError):
+            self.data = {}
+
+    def age_seconds(self) -> float:
+        ts = (self.data or {}).get("ts", 0)
+        return max(0, time.time() - ts) if ts else float("inf")
+
+    def is_stale(self, ttl: int = CLOUD_TTL_SECONDS) -> bool:
+        return self.age_seconds() > ttl
+
+    def fetch_async(self):
+        with self.lock:
+            if self.fetching:
+                return
+            self.fetching = True
+        threading.Thread(target=self._fetch_blocking, daemon=True).start()
+
+    def _fetch_blocking(self):
+        try:
+            try:
+                result = fetch_cloud_routines(self.data)
+            except Exception as e:  # never let the thread die silently with fetching=True
+                result = {**(self.data or {}), "ts": time.time(), "error": type(e).__name__}
+            with self.lock:
+                self.data = result
+            _write_cloud_cache(result)
+        finally:
+            with self.lock:
+                self.fetching = False
+
+    def summary(self) -> str:
+        """' · cloud 1 (Stand 3 min)' for the pane header."""
+        d = self.data or {}
+        if not d:
+            return " · cloud lädt…" if self.fetching else " · cloud —"
+        n = len(d.get("routines") or [])
+        s = f" · cloud {n} (Stand {_fmt_age_de(self.age_seconds())})"
+        return s + (" ↻" if self.fetching else "")
+
+
+def _write_cloud_cache(result: dict):
+    try:
+        CLOUD_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CLOUD_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(result))
+        os.chmod(tmp, 0o600)
+        tmp.replace(CLOUD_CACHE)
+    except OSError:
+        pass
+
 
 # ── launchd data layer ──────────────────────────────────────────────
 
@@ -1285,7 +1672,7 @@ def _split_widths(w: int) -> tuple:
 
 
 def draw_launchd_pane(stdscr, x0, y0, w, h, all_jobs, selected, scroll,
-                      filter_str, focused: bool):
+                      filter_str, focused: bool, cloud_info: str = ""):
     """Renders the launchd pane within rectangle (x0, y0, w, h).
     Returns adjusted (scroll, selected, filtered_jobs).
     """
@@ -1294,14 +1681,15 @@ def draw_launchd_pane(stdscr, x0, y0, w, h, all_jobs, selected, scroll,
     else:
         jobs = all_jobs
 
-    running = sum(1 for j in jobs if j["pid"] not in ("-", "0", ""))
-    failed = sum(1 for j in jobs if j["exit"] not in ("-", "0", ""))
+    local = [j for j in jobs if j.get("kind") != "cloud"]
+    running = sum(1 for j in local if j["pid"] not in ("-", "0", ""))
+    failed = sum(1 for j in local if j["exit"] not in ("-", "0", ""))
 
     # Title
     # B2: Fokus traegt das GEWICHT, nicht die Farbe — unfokussiert wird gedimmt.
     title_attr = curses.A_BOLD if focused else (curses.A_BOLD | curses.A_DIM)
     title = "LAUNCHD"
-    info = f"  {len(jobs)} jobs ({running} ok, {failed} fail)"
+    info = f"  {len(local)} jobs ({running} ok, {failed} fail){cloud_info}"
     safe_addstr(stdscr, y0, x0, title, title_attr, x0 + w)
     safe_addstr(stdscr, y0, x0 + len(title), info, 0, x0 + w)
 
@@ -1789,10 +2177,89 @@ def tail_claude_session(stdscr, index: ClaudeIndex, sid: str, project: str):
 # ── main ────────────────────────────────────────────────────────────
 
 
-def draw_agent_detail_pane(stdscr, x0, y0, w, h, job):
+def draw_cloud_detail_pane(stdscr, x0, y0, w, h, row, cloud=None):
+    """Detail of one cloud routine (or of an account whose routines are unknown).
+    Read-only by design: agenttop never creates/updates/runs a routine."""
+    clamp = x0 + w
+    health = row["health"]
+    state = health["state"]
+    cpair = curses.color_pair(HEALTH_COLOR.get(state, 4))
+    r = row.get("routine")
+    title = r["name"] if r else f"{row['account_label']} — Cloud-Konto"
+    safe_addstr(stdscr, y0, x0, f" {title}", curses.A_BOLD, clamp)
+    safe_addstr(stdscr, y0 + 1, x0, " " + "─" * (w - 2), curses.A_DIM, clamp)
+
+    def field(row_y, label, value, attr=0):
+        safe_addstr(stdscr, row_y, x0, f" {label:<9}", curses.A_DIM, clamp)
+        safe_addstr(stdscr, row_y, x0 + 10, value[: max(0, w - 11)], attr, clamp)
+
+    def wrapped(row_y, label, text, attr=0, max_lines=3):
+        lines = textwrap.wrap(text, max(10, w - 12)) or ["—"]
+        for i, ln in enumerate(lines[:max_lines]):
+            safe_addstr(stdscr, row_y + i, x0, f" {label if i == 0 else '':<9}", curses.A_DIM, clamp)
+            safe_addstr(stdscr, row_y + i, x0 + 10, ln, attr, clamp)
+        return row_y + min(len(lines), max_lines)
+
+    now = time.time()
+    label_word = {"disabled": "disabled — auf claude.ai aus", "failing": "FAILING — letzter Lauf fehlgeschlagen",
+                  "blocked": "BLOCKED — ausgesetzt", "stale": "STALE — braucht einen Blick",
+                  "transient": "transient — letzter Stand", "healthy": "healthy"}.get(state, HEALTH_LABEL_DE.get(state, state))
+    y = y0 + 2
+    field(y, "State", f"{HEALTH_ICON[state]} {label_word}", cpair | curses.A_BOLD); y += 1
+    field(y, "Konto", f"{row['account_label']} (claude.ai)"); y += 1
+    if r:
+        nxt = _iso_epoch_or_none(r.get("next_run_at"))
+        field(y, "Aktiv", "an" if r.get("enabled") else "aus"); y += 1
+        field(y, "Plan", f"{_cron_berlin(r.get('cron', ''), nxt)} Berlin   (cron {r.get('cron') or '—'} UTC)"); y += 1
+        field(y, "Modell", _short_model(r.get("model") or "")); y += 1
+        repos = ", ".join(u.replace("https://github.com/", "") for u in r.get("repos") or []) or "—"
+        field(y, "Repo", repos); y += 1
+        st = (r.get("last_status") or "").replace("ROUTINE_RUN_STATUS_", "").lower() or "—"
+        fin = _iso_epoch_or_none(r.get("last_finished_at") or r.get("last_fired_at"))
+        when = f"{_fmt_berlin(r.get('last_finished_at') or r.get('last_fired_at'))}" + (
+            f" (vor {_fmt_age_de(now - fin)})" if fin else "")
+        field(y, "Lauf", f"{st} · {when}", cpair if state == "failing" else 0); y += 1
+        nxt_s = _fmt_berlin(r.get("next_run_at"))
+        if nxt:
+            nxt_s += f" (in {_fmt_age_de(nxt - now)})" if nxt >= now else f" (vor {_fmt_age_de(now - nxt)}!)"
+        field(y, "Nächster", nxt_s, cpair if state == "stale" else 0); y += 1
+        field(y, "Session", r.get("last_session") or "—"); y += 1
+        field(y, "ID", r.get("id") or "—"); y += 1
+        fr = (r.get("last_failure") or "").replace("ROUTINE_RUN_FAILURE_REASON_", "").lower()
+        if fr and fr != "unspecified":
+            y = wrapped(y, "Grund", fr, cpair)
+    y += 1
+    y = wrapped(y, "Ursache", health["symptom"], cpair)
+    if health.get("fix"):
+        y = wrapped(y, "Fix", health["fix"], curses.color_pair(3))
+    if cloud is not None:
+        y += 1
+        field(y, "Stand", f"vor {_fmt_age_de(cloud.age_seconds())}" if cloud.data else "noch nie geladen",
+              curses.A_DIM); y += 1
+    bar = " ↵ Details   r neu laden   nur lesen (GET)"
+    safe_addstr(stdscr, y0 + h - 1, x0, bar[: max(0, w - 1)], curses.A_BOLD, clamp)
+
+
+def show_cloud_detail(stdscr, row, cloud=None):
+    """Full-screen detail of a cloud row (works below 130 cols too); any key returns."""
+    stdscr.timeout(-1)
+    try:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        draw_cloud_detail_pane(stdscr, 0, 0, w, h, row, cloud)
+        safe_addstr(stdscr, h - 1, max(0, w - 22), "beliebige Taste: zurück", curses.A_DIM, w)
+        stdscr.refresh()
+        stdscr.getch()
+    finally:
+        stdscr.timeout(2000)
+
+
+def draw_agent_detail_pane(stdscr, x0, y0, w, h, job, cloud=None):
     """Master-Detail right pane: the FULL state of the selected fleet agent —
     health, schedule, cause, fix, log tail — so pruefen-dann-verbessern is one
     glance plus one Enter (which opens Claude Code seeded on this agent)."""
+    if job.get("kind") == "cloud":
+        return draw_cloud_detail_pane(stdscr, x0, y0, w, h, job, cloud)
     clamp = x0 + w
     health = job.get("health") or agent_health(job)
     state = health["state"]
@@ -1855,7 +2322,7 @@ def _claude_badge(index, limits, now) -> str:
 
 def draw(stdscr, jobs, sel_l, scroll_l, filter_str,
          index, limits, sel_c, window_mode, focus, status_msg="",
-         fleet_only=False):
+         fleet_only=False, cloud=None):
     stdscr.erase()
     h, w = stdscr.getmaxyx()
     user = getpass.getuser()
@@ -1881,6 +2348,7 @@ def draw(stdscr, jobs, sel_l, scroll_l, filter_str,
             scroll_l, sel_l, _filtered = draw_launchd_pane(
                 stdscr, 0, body_top, w, body_h, jobs, sel_l, scroll_l,
                 filter_str, focused=True,
+                cloud_info=cloud.summary() if (cloud and fleet_only) else "",
             )
         else:
             sel_c, sessions_list = draw_claude_pane(
@@ -1891,6 +2359,7 @@ def draw(stdscr, jobs, sel_l, scroll_l, filter_str,
         scroll_l, sel_l, _filtered = draw_launchd_pane(
             stdscr, 0, body_top, launchd_w, body_h, jobs, sel_l, scroll_l,
             filter_str, focused=(focus == "launchd"),
+            cloud_info=cloud.summary() if (cloud and fleet_only) else "",
         )
         for y in range(body_top, body_top + body_h):
             safe_addstr(stdscr, y, launchd_w, "│", curses.A_DIM, w)
@@ -1898,7 +2367,7 @@ def draw(stdscr, jobs, sel_l, scroll_l, filter_str,
             sel_safe = min(sel_l, len(_filtered) - 1)
             draw_agent_detail_pane(
                 stdscr, launchd_w + 1, body_top, claude_w, body_h,
-                _filtered[sel_safe],
+                _filtered[sel_safe], cloud,
             )
         else:
             sel_c, sessions_list = draw_claude_pane(
@@ -1971,6 +2440,9 @@ def main(stdscr):
     limits = LimitsFetcher()
     if limits.is_stale():
         limits.fetch_async()  # background; UI shows cached value or "fetching…"
+    cloud = CloudFetcher()   # cloud routines: cached list now, network in the background
+    if cloud.is_stale():
+        cloud.fetch_async()
 
     fleet_only = True   # default lens: only YOUR agents (com.hausverwaltung.*), never vendor jobs — 'a' toggles
 
@@ -1992,8 +2464,12 @@ def main(stdscr):
                     d = d[len(pfx):]
                     break
             j["display"] = d
-        # worst first — the thing that needs you is always at the top
-        js.sort(key=lambda j: (HEALTH_ORDER.index(j["health"]["state"]), j["label"]))
+        # cloud routines join the fleet: same health vocabulary, same worst-first
+        js += cloud_rows(cloud.data)
+        # worst first — the thing that needs you is always at the top; on a tie
+        # local agents come first, the cloud group follows
+        js.sort(key=lambda j: (HEALTH_ORDER.index(j["health"]["state"]),
+                               j.get("kind") == "cloud", j["label"]))
         return js
 
     prev_states: dict = {}
@@ -2004,6 +2480,8 @@ def main(stdscr):
         the Observer applies between its Wednesday runs."""
         bad = ("failing", "blocked", "dead")
         for j in js:
+            if j.get("kind") == "cloud":
+                continue  # the investigate helper takes a launchd label
             state = (j.get("health") or {}).get("state")
             prev = prev_states.get(j["label"])
             prev_states[j["label"]] = state
@@ -2036,7 +2514,7 @@ def main(stdscr):
         scroll_l, sel_l, sel_c, sessions_list = draw(
             stdscr, jobs, sel_l, scroll_l, filter_str,
             index, limits, sel_c, window_mode, focus, status_msg,
-            fleet_only=fleet_only,
+            fleet_only=fleet_only, cloud=cloud,
         )
         ch = stdscr.getch()
         tick += 1
@@ -2049,6 +2527,8 @@ def main(stdscr):
             added = index.refresh()
             if limits.is_stale():
                 limits.fetch_async()
+            if cloud.is_stale():
+                cloud.fetch_async()
             if added and time.time() - last_save > SAVE_INTERVAL_SECONDS:
                 index.save()
                 last_save = time.time()
@@ -2077,6 +2557,7 @@ def main(stdscr):
             focus = "claude" if focus == "launchd" else "launchd"
             continue
         if ch == ord('r'):
+            cloud.fetch_async()
             jobs = visible_jobs()
             index.refresh()
             status_msg = "Refreshed"
@@ -2089,6 +2570,16 @@ def main(stdscr):
             continue
 
         # Pane-specific keys
+        view_ = current_view() if focus == "launchd" else []
+        sel_row = view_[sel_l] if 0 <= sel_l < len(view_) else None
+        if sel_row is not None and sel_row.get("kind") == "cloud" and ch in (
+                ord('R'), ord('s'), ord('x'), ord('l'), 10, 13):
+            if ch in (10, 13):
+                show_cloud_detail(stdscr, sel_row, cloud)
+            else:
+                status_msg = "Cloud-Routine: nur lesen — ändern auf claude.ai"
+                status_msg_until = tick + 3
+            continue
         if focus == "launchd":
             if ch == ord('/'):
                 new = edit_filter(stdscr, filter_str)
@@ -2234,7 +2725,39 @@ def _once_claude():
         print(f"       {t0}{' ' * 18}{tn}")
 
 
+def _once_cloud():
+    """Print cloud routines + per-account state once. --no-fetch = cache only."""
+    try:
+        cached = json.loads(CLOUD_CACHE.read_text())
+    except (OSError, json.JSONDecodeError):
+        cached = {}
+    if "--no-fetch" in sys.argv:
+        data = cached
+        print(f"(cache, {_fmt_age_de(time.time() - data.get('ts', 0)) if data else 'leer'})")
+    else:
+        data = fetch_cloud_routines(cached)
+        _write_cloud_cache(data)
+    now = time.time()
+    for short, acc in sorted((data.get("accounts") or {}).items()):
+        st = acc.get("state", "?")
+        extra = f" · {acc['detail']}" if acc.get("detail") else ""
+        more = " · has_more (nicht alle geladen)" if acc.get("has_more") else ""
+        print(f"konto {short:<5} {acc.get('label', ''):<8} {st}{extra}{more}")
+    print()
+    for j in cloud_rows(data, now):
+        r = j.get("routine")
+        if r:
+            print(f"{j['icon']} {j['display']:<60} {j['schedule']:<16} "
+                  f"{_short_model(r.get('model') or ''):<10} {j['status_text']:<9} "
+                  f"next {_fmt_berlin(r.get('next_run_at'))}  — {j['health']['symptom']}")
+        else:
+            print(f"{j['icon']} {j['display']:<60} {j['status_text']:<9} — {j['health']['symptom']}")
+
+
 if __name__ == "__main__":
+    if "--once-cloud" in sys.argv:
+        _once_cloud()
+        sys.exit(0)
     if "--once" in sys.argv:
         _once_launchd()
         sys.exit(0)

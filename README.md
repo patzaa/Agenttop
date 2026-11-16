@@ -83,6 +83,34 @@ agent flipping to failing/blocked fires a clickable macOS notification
 between its weekly runs. Claude spend stays visible as a compact `⚡` header badge;
 `a` brings back the classic two-pane view (all jobs + full Claude pane).
 
+### Cloud routines (claude.ai)
+
+Fleet mode also lists your **Claude Code cloud routines** — the scheduled remote
+agents on claude.ai — as `cloud/<account>: <name>` rows, sorted worst-first with
+the launchd agents (on a tie the cloud rows follow the local ones). Routines
+belong to a claude.ai *account*, so agenttop asks every profile declared in
+`~/.claude-usage/labels.json` (`hv<N>` entries) with that profile's own login:
+
+- **Columns** — schedule converted from the UTC cron to Europe/Berlin
+  (`Di,Do 01:00`; anything non-trivial stays raw and is labelled `UTC`), `cloud`
+  in the PID column, health state.
+- **Problems stand out** like an unhealthy agent: last run failed `✗`, enabled
+  but no next run or the next run overdue `⚠`, suspended `⚠`, disabled `-`.
+- **Account rows** — a profile whose routines are unknown gets one row:
+  `⚠ Login fehlt`, `⚠ Token abgelaufen`, `⚠ Token abgelehnt`; a network error
+  keeps the last known list and shows `○ Abruf fehlgeschlagen (Stand vor …)`.
+- **Detail** (right pane, or `Enter` for a full-screen view below 130 columns):
+  account, cron, model, repo, last run status + time, next run, the last run's
+  session id, the routine id, failure reason. `R`/`s`/`x`/`l` are refused on
+  cloud rows — routines are changed on claude.ai, never here.
+
+Read-only by design: one `GET /v1/code/triggers` per profile every 10 minutes
+(and on `r`), in a background thread. The token is read from the macOS keychain
+where `hv-switch` keeps the profile's canonical credential, used for that one
+request and never printed, logged or cached. agenttop **never refreshes a token
+or writes the keychain** — refresh tokens are single-use and belong to
+`hv-switch`; an expired token is shown, not renewed.
+
 > System daemons in `/Library/LaunchDaemons` need `sudo` to restart — agenttop tells you the exact command when permission is denied.
 
 ## Right pane — Claude usage & spend
@@ -106,7 +134,7 @@ Reads your Claude Code session logs in `~/.claude/projects/**/*.jsonl` and aggre
 | key | action |
 |-----|--------|
 | `Tab` | switch pane focus |
-| `r` | force refresh |
+| `r` | force refresh (also re-fetches cloud routines) |
 | `f` | fetch Anthropic limits now (costs 1 message) |
 | `q` | quit |
 
@@ -132,6 +160,8 @@ For scripts, cron, or a quick glance without the TUI:
 agenttop --once                  # print the launchd job table once and exit
 agenttop --once-claude           # print a Claude usage summary (makes 1 billable call)
 agenttop --once-claude --no-fetch # same, but use cached rate-limit headers (free)
+agenttop --once-cloud            # print cloud routines + per-account login state
+agenttop --once-cloud --no-fetch # same, from the routines cache only
 ```
 
 These share the same on-disk index cache, so running `--once-claude` also warms it for the TUI.
@@ -144,8 +174,9 @@ These share the same on-disk index cache, so running `--once-claude` also warms 
 |------|------|
 | `~/.cache/agenttop/index-cache.pkl` | parsed Claude usage index (rebuildable) |
 | `~/.cache/agenttop/anthropic-limits.json` | last fetched rate-limit headers (1h TTL) |
+| `~/.cache/agenttop/routines.json` | cloud routine list + per-account state, no tokens (10 min TTL) |
 
-Both are caches — safe to delete; agenttop regenerates them.
+All are caches — safe to delete; agenttop regenerates them.
 
 ---
 
