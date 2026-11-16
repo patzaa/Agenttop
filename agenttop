@@ -225,6 +225,8 @@ CLOUD_HEADERS = {
     "accept": "application/json",
 }
 CLOUD_PROFILE_RE = re.compile(r"^hv\d+$")  # utum (enterprise) is never queried
+# Profiles that never own cloud routines — not queried, no account row.
+CLOUD_SKIP_PROFILES = frozenset({"hv3"})
 BERLIN = "Europe/Berlin"
 WEEKDAYS_DE = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"]  # cron dow order (0 = Sunday)
 
@@ -274,7 +276,7 @@ def cloud_profiles() -> list:
         prof = {}
     out = []
     for short in sorted(prof):
-        if CLOUD_PROFILE_RE.match(short):
+        if CLOUD_PROFILE_RE.match(short) and short not in CLOUD_SKIP_PROFILES:
             out.append({"short": short, "dir": str(Path.home() / f".claude-{short}"),
                         "label": (prof[short] or {}).get("label") or short})
     return out
