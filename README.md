@@ -5,7 +5,7 @@ A terminal dashboard — `htop`-style — for the two things running quietly in 
 1. **Your background agents** — every scheduled/persistent job macOS runs for you via **launchd** (`~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`).
 2. **Your Claude spend** — how many tokens Claude Code is burning, per model, per project, per session, plus your live Anthropic rate-limit budget.
 
-One screen, master-detail, auto-refreshing every 2 seconds. Zero dependencies — pure Python 3 standard library (`curses` + `json`). It opens in **fleet mode**: your own agents, worst-first, with the selected agent's full state on the right — `↵` opens a fresh Claude Code session split right next to it, already seeded to fix that agent. `Tab` flips the right pane to the Claude/token view; `x` switches an agent on/off.
+One screen, master-detail, auto-refreshing every 2 seconds. Zero dependencies — pure Python 3 standard library (`curses` + `json`). It opens in **fleet mode**: your own agents, worst-first, with the selected agent's full state on the right — `↵` opens a fresh Claude Code session in its own herdr workspace (labelled with the session name), already seeded to fix that agent. `Tab` flips the right pane to the Claude/token view; `x` switches an agent on/off.
 
 ![agenttop — fleet view](docs/agenttop-fleet.png)
 

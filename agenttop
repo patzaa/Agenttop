@@ -48,7 +48,6 @@ import json
 import os
 import pickle
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -1019,59 +1018,36 @@ def launch_claude_on_agent(job: dict) -> str:
     # Unique per press — every Enter is a FRESH session by design.
     name = f"fix-{short}-{time.strftime('%H%M%S')}"
 
-    # The prompt is multi-line and full of backticks/quotes — never put it on a
-    # shell command line that gets typed into a pane. Write it to a file and
-    # let the shell expand it via $(cat …).
-    prompt_dir = Path.home() / ".cache" / "agenttop" / "prompts"
-    try:
-        prompt_dir.mkdir(parents=True, exist_ok=True)
-        prompt_file = prompt_dir / f"{name}.txt"
-        prompt_file.write_text(prompt)
-    except OSError as e:
-        return fallback(f"Prompt-Datei: {type(e).__name__}")
-    cmd = f'cd {shlex.quote(workdir)} && claude "$(cat {shlex.quote(str(prompt_file))})"'
-
-    # Inside herdr, agenttop knows its own tab (HERDR_TAB_ID is set in every
-    # pane): split RIGHT next to this very session — agenttop stays visible on
-    # the left, Claude works beside it. Anchor to OUR tab explicitly; splitting
-    # relative to the focused pane would land in whatever tab the user switched
-    # to. Outside herdr (or if our pane can't be found), open a fresh dedicated
-    # workspace instead. herdr's CLI has no "agent start" — the real primitives
-    # are `pane split` + `pane run`.
-    own_tab = os.environ.get("HERDR_TAB_ID", "")
-    own_pane = os.environ.get("HERDR_PANE_ID", "")
+    # Every fix session gets its OWN workspace (Dan, 23.11.2026): splitting next
+    # to agenttop put it into whatever workspace agenttop happened to run in —
+    # three launchd-fix sessions landed in the Coordinator's workspace. Label =
+    # session name; Enter is a click, so the new workspace takes focus.
+    # herdr 0.9.5: `agent start <name> --kind claude --pane <id> -- <args>` in the
+    # workspace's root pane (it has no --cwd/--workspace). The prompt travels as
+    # one argv item — never typed into a shell line.
     wsid = ""
     try:
-        if own_tab and not own_pane:
-            err, data = herdr("pane", "list")
-            panes = [p for p in (data.get("result", {}).get("panes") or [])
-                     if isinstance(p, dict) and str(p.get("tab_id", "")) == own_tab]
-            focused = [p for p in panes if p.get("focused")]
-            if focused or panes:
-                own_pane = str((focused or panes)[0].get("pane_id", ""))
-        if own_pane:
-            err, data = herdr("pane", "split", own_pane, "--direction", "right",
-                              "--cwd", workdir, "--focus")
-            if err:
-                return fallback(f"herdr split: {err}")
-            new_pane = str(data["result"]["pane"]["pane_id"])
-            err, _ = herdr("pane", "run", new_pane, cmd)
-            if err:
-                subprocess.run(["herdr", "pane", "close", new_pane], capture_output=True, timeout=10)
-                return fallback(f"herdr run: {err}")
-            return f"Claude ({name}) öffnet rechts daneben …"
-
-        err, data = herdr("workspace", "create", "--cwd", workdir, "--label", f"🔭 {short}")
+        # Abo-Profil as the workspace's env (like hausverwaltung-notify-open.sh), so the
+        # claude herdr starts there bills the slot claude-profile-resolve picks.
+        env_args: list[str] = []
+        resolver = Path.home() / ".local" / "bin" / "claude-profile-resolve"
+        if os.access(resolver, os.X_OK):
+            r = subprocess.run([str(resolver), workdir], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip():
+                env_args = ["--env", f"CLAUDE_CONFIG_DIR={r.stdout.strip()}"]
+        err, data = herdr("workspace", "create", "--cwd", workdir, "--label", name,
+                          *env_args, "--focus")
         if err:
             return fallback(f"herdr workspace: {err}")
         wsid = str(data["result"]["workspace"]["workspace_id"])
         root_pane = str(data["result"]["root_pane"]["pane_id"])
-        err, _ = herdr("pane", "run", root_pane, cmd)
+        err, _ = herdr("agent", "start", name, "--kind", "claude", "--pane", root_pane,
+                       "--", prompt, timeout=45)
         if err:
-            # never leave an empty shell behind
+            # never leave an empty workspace behind
             subprocess.run(["herdr", "workspace", "close", wsid], capture_output=True, timeout=10)
-            return fallback(f"herdr run: {err}")
-        return f"Claude ({name}) öffnet für {short} …"
+            return fallback(f"herdr agent start: {err}")
+        return f"Claude ({name}) öffnet in eigenem Workspace …"
     except (subprocess.SubprocessError, KeyError, TypeError, ValueError) as e:
         if wsid:
             subprocess.run(["herdr", "workspace", "close", wsid], capture_output=True, timeout=10)
