@@ -18,8 +18,10 @@ GRAU = bewusst aus (disabled via 'x'-Toggle) · Chroma: ok-Grün + fail-Rot +
 warn-Bernstein, alle gedämpft · Fokus = bold, nicht Farbe · bg = Terminal-Default.
 
 ## Arbeiten am Code
-- Pure-Logik headless testen: `python3 -c "from importlib.machinery import
-  SourceFileLoader; m = SourceFileLoader('agenttop','agenttop').load_module(); …"`
+- Pure-Logik headless testen (`load_module()` gibt es ab Python 3.15 nicht mehr):
+  `python3 -c "import importlib.util as u; from importlib.machinery import
+  SourceFileLoader as L; l = L('agenttop','agenttop'); m =
+  u.module_from_spec(u.spec_from_loader('agenttop',l)); l.exec_module(m); …"`
 - TUI-Smoke ohne Sichtkontakt: `(sleep 4; printf 'q') | script -q /dev/null ./agenttop`
   — Traceback im Output = Fail.
 - `--once` / `--once-claude` sind die nicht-interaktiven Modi.

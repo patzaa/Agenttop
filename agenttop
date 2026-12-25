@@ -762,9 +762,10 @@ def stop_job(job):
 # that makes agenttop a hub: select an agent, press Enter, and Claude Code opens
 # in a fresh herdr workspace already seeded to investigate+improve THAT agent.
 
-# YOUR label prefixes — never vendor jobs. com.houseclaw.* are the product's
-# bridge/tunnel agents, com.dan.* the personal crons (found by audit 2026-07-15).
-FLEET_PREFIXES = ("com.hausverwaltung.", "com.houseclaw.", "com.dan.")
+# YOUR label prefixes — never vendor jobs. com.houseclaw.* / de.houseclaw.* are
+# the product's own services, com.dan.* / de.dan.* the personal jobs.
+FLEET_PREFIXES = ("com.hausverwaltung.", "com.houseclaw.", "de.houseclaw.",
+                  "com.dan.", "de.dan.")
 
 # Health states, most-severe first (drives sort + colour). "disabled" sits at
 # the bottom: deliberately off is the least urgent thing on the board.
@@ -877,6 +878,14 @@ def is_fleet_agent(label: str) -> bool:
     return any(label.startswith(p) for p in FLEET_PREFIXES)
 
 
+def fleet_short(label: str) -> str:
+    """Bare agent name — the fleet prefix is noise in lists and titles."""
+    for pfx in FLEET_PREFIXES:
+        if label.startswith(pfx):
+            return label[len(pfx):]
+    return label
+
+
 def _blocking_skip(text: str) -> bool:
     return bool(re.search(r"uncommitted|dirty|not a git|no such|command not found|missing|permission denied|cannot", text, re.I))
 
@@ -951,6 +960,13 @@ def agent_health(job: dict) -> dict:
                     return {"state": "recovering", "symptom": "letzter Lauf blockiert (dirty tree), Baum jetzt sauber", "fix": "nichts — klärt sich beim nächsten Lauf"}
             return {"state": "blocked", "symptom": reason, "fix": fix_hint(reason)}
         return {"state": "transient", "symptom": reason, "fix": fix_hint(reason)}
+    # Exit 0 proves nothing (silent skips), but a non-zero exit is always real:
+    # a job without a known outcome line must not read as healthy. SIGTERM (-15)
+    # is excluded — that is what 's' (stop) and a bootout leave behind.
+    if job["exit"] not in ("-", "0", "-15", "", None):
+        last = next((ln.strip() for ln in reversed(tail) if ln.strip()), "Log leer")
+        sym = f"exit {job['exit']}: {last}"
+        return {"state": "failing", "symptom": sym, "fix": fix_hint(sym)}
     if outcome:
         return {"state": "healthy", "symptom": outcome, "fix": ""}
     return {"state": "healthy", "symptom": "läuft", "fix": ""}
@@ -2241,7 +2257,7 @@ def draw_agent_detail_pane(stdscr, x0, y0, w, h, job, cloud=None):
     clamp = x0 + w
     health = job.get("health") or agent_health(job)
     state = health["state"]
-    short = job["label"].replace("com.hausverwaltung.", "")
+    short = fleet_short(job["label"])
     cpair = curses.color_pair(HEALTH_COLOR.get(state, 4))
 
     safe_addstr(stdscr, y0, x0, f" {short}", curses.A_BOLD, clamp)
@@ -2422,7 +2438,7 @@ def main(stdscr):
     if cloud.is_stale():
         cloud.fetch_async()
 
-    fleet_only = True   # default lens: only YOUR agents (com.hausverwaltung.*), never vendor jobs — 'a' toggles
+    fleet_only = True   # default lens: only YOUR agents (FLEET_PREFIXES), never vendor jobs — 'a' toggles
 
     def visible_jobs():
         js = collect_jobs()
@@ -2436,12 +2452,7 @@ def main(stdscr):
             j["color"] = HEALTH_COLOR[h_["state"]]
             j["status_text"] = h_["state"]
             # list shows the bare agent name; the prefix is noise here
-            d = j["label"]
-            for pfx in FLEET_PREFIXES:
-                if d.startswith(pfx):
-                    d = d[len(pfx):]
-                    break
-            j["display"] = d
+            j["display"] = fleet_short(j["label"])
         # cloud routines join the fleet: same health vocabulary, same worst-first
         js += cloud_rows(cloud.data)
         # worst first — the thing that needs you is always at the top; on a tie
@@ -2465,7 +2476,7 @@ def main(stdscr):
             prev_states[j["label"]] = state
             if state in bad and prev is not None and prev not in bad:
                 if shutil.which("terminal-notifier"):
-                    short = j["label"].replace("com.hausverwaltung.", "")
+                    short = fleet_short(j["label"])
                     subprocess.Popen([
                         "terminal-notifier",
                         "-title", f"agenttop: {short} → {state.upper()}",
@@ -2523,7 +2534,7 @@ def main(stdscr):
             jobs = visible_jobs()
             sel_l = 0
             scroll_l = 0
-            status_msg = "Alle launchd-Agenten" if not fleet_only else "Nur deine Flotte (com.hausverwaltung.*)"
+            status_msg = "Alle launchd-Agenten" if not fleet_only else "Nur deine Flotte"
             status_msg_until = tick + 3
             continue
         if ch in (ord('q'), ord('Q')):

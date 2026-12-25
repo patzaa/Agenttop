@@ -62,13 +62,16 @@ Lists every launch agent and daemon, with live status pulled from `launchctl lis
 ## Fleet mode (default) — your agents, master-detail
 
 agenttop starts in **fleet mode**: only the agents *you* built (label prefixes in
-`FLEET_PREFIXES` — `com.hausverwaltung.*`, `com.houseclaw.*`, `com.dan.*`), never
+`FLEET_PREFIXES` — `com.hausverwaltung.*`, `com.houseclaw.*`, `de.houseclaw.*`, `com.dan.*`,
+`de.dan.*`; edit the tuple for your own), never
 Microsoft/Adobe/vendor helpers. The left pane lists them **worst-first** with a
 health state derived the way a watchdog would:
 
 - a silent skip exits 0, so `LastExitStatus` lies — the log tail's most recent
   outcome line is what gets classified (`failing` / `blocked` / `stale` /
   `recovering` / `transient` / `healthy`),
+- the reverse is always real: a non-zero last exit is `failing` even when the log
+  has no recognisable outcome line (except SIGTERM, which a deliberate stop leaves),
 - a dirty-tree block is re-checked against the repo *now* (clean again →
   `recovering`, not a stale alarm),
 - a keep-alive service with a live PID is healthy no matter how quiet its log,
@@ -191,7 +194,7 @@ Without herdr, ↵ falls back gracefully (herdr is optional for everything else)
 
 ## The fleet it watches
 
-The actual background agents running on this machine (upgrade validation, release-notes review, security/UI watch, deploy validation, audits, worktree cleanup) live in [`patzaa/autonomous-background-agents`](https://github.com/patzaa/autonomous-background-agents) — scripts, launchd plists, shared libraries, and the clickable-notification helpers, with a README describing every agent and its schedule.
+[`patzaa/autonomous-background-agents`](https://github.com/patzaa/autonomous-background-agents) describes the background agents running on this machine (audits, upstream and security watch, watchdog, worktree reports) and their schedules. The scripts, plists and notification helpers there are a September 2026 snapshot; the live versions are maintained privately.
 
 ---
 
